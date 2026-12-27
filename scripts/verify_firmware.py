@@ -11,7 +11,14 @@ import subprocess
 import sys
 
 from ego_image import parse_sodk, sha256
-from repack_ego import LEB_SIZE, MOD_CUSTOM_MAX_LEBS, tree_manifest
+from repack_ego import (
+    LEB_SIZE,
+    MOD_CUSTOM_MAX_LEBS,
+    UVC_KMOD_BMCONTROLS_OFF,
+    UVC_KMOD_BMCONTROLS_PATCHED,
+    UVC_KMOD_PATH,
+    tree_manifest,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -103,10 +110,23 @@ def main(argv: list[str] | None = None) -> int:
         if actual_mode != mode:
             raise RuntimeError(f"{rel} mode is {actual_mode:o}, expected {mode:o}")
 
+    uvc_module = (extracted_tree / UVC_KMOD_PATH).read_bytes()
+    actual_bmcontrols = bytes(uvc_module[
+        UVC_KMOD_BMCONTROLS_OFF:
+        UVC_KMOD_BMCONTROLS_OFF + len(UVC_KMOD_BMCONTROLS_PATCHED)
+    ])
+    if actual_bmcontrols != UVC_KMOD_BMCONTROLS_PATCHED:
+        raise RuntimeError(
+            "usb_f_uvc Camera Terminal focus bitmap was not patched: "
+            f"{actual_bmcontrols.hex()}"
+        )
+
     print(f"firmware verified: {args.firmware}")
     print(f"firmware size={len(final['data'])} sha256={sha256(final['data'])}")
     print(f"custom UBIFS: {len(custom)} bytes ({lebs} LEBs)")
     print(f"custom tree verified: {len(actual)} entries, all modes and hashes preserved")
+    print("usb_f_uvc Camera Terminal bmControls: "
+          f"{actual_bmcontrols.hex()} (Focus Absolute exposed)")
     for rel, mode in critical.items():
         print(f"  {mode:o} {rel}")
     return 0

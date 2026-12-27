@@ -35,18 +35,26 @@
    - `1920x540`
    - `1280x360`
    - 支持 `30`、`60`、`120fps`
-6. 修复 Linux 4.9 `usb_f_uvc` 在 configfs 多格式清理时的内核异常。
+   - 通过标准 UVC Camera Terminal 的 Focus Absolute 暴露 `V4L2_CID_FOCUS_ABSOLUTE`，范围为 `80` 到 `5000 mm`，每步 `1 mm`，并同步驱动左右 VCM
+   - 主机端可直接用 `v4l2-ctl -d /dev/video4 --list-ctrls` 查看，并通过 `v4l2-ctl -d /dev/video4 --set-ctrl focus_absolute=300` 调节
+6. 修复 USB gadget 绑定状态误判，并在切换 MJPEG/H.264 时完整重建 UVC configfs。
 7. 增加待机省电逻辑，包括 IMU、音频、传感器帧率、背光和 CPU 动态调节。
+8. UVC 结束后自动恢复普通预览，避免 120fps 的 mode 6 管线残留在 USB 空闲状态。
+9. 重构 `eagle` 定时刷新与重绘路径，降低主线程空闲占用。
+   - RTC 日期范围保护从每 `500 ms` 检查一次降为每 `60 s` 一次，首次检查仍正常执行。
+   - 电池与存储轮询从每 `500 ms` 一次降为每 `2 s` 一次。
+   - 顶栏电池状态未变化时，跳过 `setProperty()` 和 `QWidget::update()`，避免无效重绘。
+   - 实机热加载对比中，`eagle` 主线程空闲占用由约 `7.8%` 单核降至约 `0.4%` 单核。
 
 ## 本次提交产物的 SHA-256
 
 最终数值以 `firmware/SHA256SUMS` 与 `rescue/sd-files/SHA256SUMS` 为准。
 
-`text
-1f6854902d5c08b666e5314a4af0f5f7ca4ad2f67ed1a6b42db06d2e4caafcc6  firmware/update_debug_v3.0.17.6.ego
+```text
+01d110a6d4ad3ae39e4d066299d9b2618755044d6fc3633370f4a58ac40eb2df  firmware/update_debug_v3.0.17.6.ego
 5e0899dadbc19c1731cdb320a8fcaf15d3a3a38dc8a07b38997e9274d9994fa8  rescue/sd-files/SigmastarUpgradeSD.bin
 2a7e27c643df31dcd76e243008fc9845a1fc68a8f6d54fa0fdd1646228f42d26  rescue/sd-files/UBOOT
-`
+```
 
 ## customer 卷容量
 
@@ -121,8 +129,11 @@ sudo ./rescue/prepare_sd.sh --yes /dev/sdX
 4. 检查动态库所需 GLIBC 版本不得高于 2.30。
 5. 在 ARMv7 QEMU 中运行 Thumb-2 Hook、屈光度曲线与 `dlopen(RTLD_NOW)` 测试。
 6. 使用 `-x lzo -j 4MiB` 打包 403 LEB 的修改版 `custom` UBIFS，并生成 SODK 固件。
-7. 从最终 `.ego` 反向提取 `custom`，逐个比较全部 211 个条目的类型、权限、大小、哈希和符号链接目标。
-8. 生成并校验单次完成的 SD 救砖包、U-Boot、ENV0、7 MiB rootfs、原厂 custom 和全部校验文件。
+7. 校验 `cardv` 与 `eagle` 中 Hook 目标符号地址和固定 Thumb thunk 字节。
+8. 从最终 `.ego` 反向提取 `custom`，逐个比较全部 211 个条目的类型、权限、大小、哈希和符号链接目标。
+9. 生成并校验单次完成的 SD 救砖包、U-Boot、ENV0、7 MiB rootfs、原厂 custom 和全部校验文件。
+
+`/data/egomod.conf` 还可微调 `eagle_date_check_ms`、`eagle_battery_poll_ms` 和 `eagle_battery_dedupe`。默认值分别为 `60000`、`2000` 和 `1`。
 
 ## 仓库结构
 

@@ -9,20 +9,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
 #define EAGLE_LOG       "/tmp/egomod_eagle.log"
 #define VIDEO_MENU_TAG  99
-#define VIDEO_PAGE_ID   28  /* Reuse unused stock SettingWebcamPage slot for 100% native QScrollArea/QStackedWidget */
+#define VIDEO_PAGE_ID   26  /* Unused stock createPage slot; no existing menu binds it */
 
 /* Binary-verified fixed virtual addresses in eagle (ET_EXEC, update_v3.0.17.ego) */
 #define ADDR_SETTING_MAIN_PRIV_INIT   0x0048c5dcu
 #define ADDR_SETTING_MAIN_ENTER       0x0048d1a8u
 #define ADDR_SETTING_CREATE_PAGE      0x00491390u
-#define ADDR_WEBCAM_PAGE_CTOR         0x004aa964u
+#define ADDR_CREATE_PAGE_TBH          0x004913aeu
+#define ADDR_AUTOPLAY_PAGE_CTOR       0x0049feb4u
 #define ADDR_PAGEMAP_INSERT           0x00491260u
 #define ADDR_CELL_MOUSE_RELEASE       0x0078f224u
+
+#define CREATE_PAGE_SLOT26_ORIG       0x01efu  /* Original no-op epilogue */
+#define CREATE_PAGE_SLOT27_AUTOPLAY   0x01f2u  /* SettingAutoPlayingPage shell */
 
 #define FN_QSTR_CTOR_UTF8             ((void (*)(void *, const char *))(0x00385f68u | 1u))
 #define FN_QSTR_DTOR                  ((void (*)(void *))(0x00385714u | 1u))
@@ -50,12 +55,14 @@ static egomod_cfg_t g_vcfg;
 static thumb_hook_t g_hk_main_init;
 static thumb_hook_t g_hk_main_enter;
 static thumb_hook_t g_hk_create_page;
-static thumb_hook_t g_hk_webcam_ctor;
+static thumb_hook_t g_hk_autoplay_ctor;
 static thumb_hook_t g_hk_pagemap_insert;
 static thumb_hook_t g_hk_mouse_release;
 
 static int   g_video_preset       = 0;
-static int   g_hijack_webcam_ctor = 0;
+static int   g_hijack_autoplay_ctor = 0;
+static int   g_create_video_page  = 0;
+static int   g_video_dispatch_ready = 0;
 static void *g_video_cell         = NULL;
 static void *g_video_page         = NULL;
 static void *g_check_cells[EGOMOD_VIDEO_PRESET_COUNT];
@@ -120,7 +127,7 @@ static void update_check_cells_state(void) {
 static void hooked_main_priv_init(void *priv) {
     fn_void_ptr_t orig = (fn_void_ptr_t)g_hk_main_init.trampoline;
     if (orig) orig(priv);
-    if (!priv) return;
+    if (!g_video_dispatch_ready || !priv) return;
 
     void *main_page = *(void **)priv;
     if (!main_page) return;
@@ -136,7 +143,7 @@ static void hooked_main_priv_init(void *priv) {
     FN_QSTR_CTOR_UTF8(&qtitle, "录像模式");
     FN_QSTR_CTOR_UTF8(&qval, g_egomod_video_presets[g_video_preset].label);
 
-    /* bindPage = VIDEO_PAGE_ID (28) -> 100% native QScrollArea & QStackedWidget submenu! */
+    /* bindPage = VIDEO_PAGE_ID -> native QScrollArea & QStackedWidget submenu */
     FN_MENU_CELL_CTOR(cell, main_page, &qicon, &qtitle, &qval, VIDEO_PAGE_ID);
 
     void **vtable = *(void ***)main_page;
@@ -160,8 +167,8 @@ static void hooked_main_enter(void *main_page) {
     update_video_cell_label();
 }
 
-static void hooked_webcam_ctor(void *self, void *parent) {
-    if (g_hijack_webcam_ctor && self) {
+static void hooked_autoplay_ctor(void *self, void *parent) {
+    if (g_hijack_autoplay_ctor && self) {
         memset(self, 0, 0x40u);
         FN_ABSTRACT_PAGE_CTOR(self, parent);
 
@@ -187,14 +194,15 @@ static void hooked_webcam_ctor(void *self, void *parent) {
                    self, EGOMOD_VIDEO_PRESET_COUNT);
         return;
     }
-    fn_page_ctor_t orig = (fn_page_ctor_t)g_hk_webcam_ctor.trampoline;
+    fn_page_ctor_t orig = (fn_page_ctor_t)g_hk_autoplay_ctor.trampoline;
     if (orig) orig(self, parent);
 }
 
 static void *hooked_pagemap_insert(void *map, const int *key, const void *val) {
     fn_pagemap_insert_t orig = (fn_pagemap_insert_t)g_hk_pagemap_insert.trampoline;
-    if (g_hijack_webcam_ctor && key && *key == VIDEO_PAGE_ID && val) {
+    if (g_create_video_page && key && *key == VIDEO_PAGE_ID && val) {
         setting_page_data_t mod = *(const setting_page_data_t *)val;
+        mod.page_id = VIDEO_PAGE_ID;
         mod.title_qstr = NULL;
         FN_QSTR_CTOR_UTF8(&mod.title_qstr, "录像模式");
         void *ret = orig ? orig(map, key, &mod) : NULL;
@@ -206,10 +214,13 @@ static void *hooked_pagemap_insert(void *map, const int *key, const void *val) {
 
 static void hooked_create_page(void *priv, int page_id) {
     fn_create_page_t orig = (fn_create_page_t)g_hk_create_page.trampoline;
-    if (page_id == VIDEO_PAGE_ID && orig) {
-        g_hijack_webcam_ctor = 1;
+    if (g_video_dispatch_ready && page_id == VIDEO_PAGE_ID && orig) {
+        /* Slot 26 is patched to execute slot 27's page-framework path. */
+        g_create_video_page = 1;
+        g_hijack_autoplay_ctor = 1;
         orig(priv, page_id);
-        g_hijack_webcam_ctor = 0;
+        g_hijack_autoplay_ctor = 0;
+        g_create_video_page = 0;
         return;
     }
     if (orig) orig(priv, page_id);
@@ -242,16 +253,42 @@ static void hooked_mouse_release(void *self, void *ev) {
     }
 }
 
+static int patch_video_page_dispatch(void) {
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    if (page_sz < 4096) page_sz = 4096;
+
+    uintptr_t slot_addr = (uintptr_t)ADDR_CREATE_PAGE_TBH + VIDEO_PAGE_ID * 2u;
+    uintptr_t page_start = slot_addr & ~(page_sz - 1);
+    if (mprotect((void *)page_start, page_sz,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return -1;
+    }
+
+    volatile uint16_t *slot = (volatile uint16_t *)slot_addr;
+    if (*slot != CREATE_PAGE_SLOT26_ORIG) {
+        return -2;
+    }
+    *slot = CREATE_PAGE_SLOT27_AUTOPLAY;
+    __builtin___clear_cache((char *)slot_addr, (char *)(slot_addr + 2u));
+    return 0;
+}
+
 void video_mod_init(const egomod_cfg_t *cfg) {
     if (cfg) g_vcfg = *cfg;
     memset(g_check_cells, 0, sizeof(g_check_cells));
     g_video_preset = load_video_preset();
     send_video_preset_ipc(g_video_preset);
 
+    g_video_dispatch_ready = (patch_video_page_dispatch() == 0);
+    if (!g_video_dispatch_ready) {
+        egomod_log(EAGLE_LOG, g_vcfg.debug_log,
+                   "VIDEO_MOD: failed to enable page slot %d", VIDEO_PAGE_ID);
+    }
+
     thumb_hook_install(&g_hk_main_init,      (uintptr_t)ADDR_SETTING_MAIN_PRIV_INIT, (void *)hooked_main_priv_init, 1);
     thumb_hook_install(&g_hk_main_enter,     (uintptr_t)ADDR_SETTING_MAIN_ENTER,     (void *)hooked_main_enter,     1);
     thumb_hook_install(&g_hk_create_page,    (uintptr_t)ADDR_SETTING_CREATE_PAGE,    (void *)hooked_create_page,    1);
-    thumb_hook_install(&g_hk_webcam_ctor,    (uintptr_t)ADDR_WEBCAM_PAGE_CTOR,       (void *)hooked_webcam_ctor,    1);
+    thumb_hook_install(&g_hk_autoplay_ctor,  (uintptr_t)ADDR_AUTOPLAY_PAGE_CTOR,     (void *)hooked_autoplay_ctor,  1);
     thumb_hook_install(&g_hk_pagemap_insert, (uintptr_t)ADDR_PAGEMAP_INSERT,         (void *)hooked_pagemap_insert, 1);
     thumb_hook_install(&g_hk_mouse_release,  (uintptr_t)ADDR_CELL_MOUSE_RELEASE,     (void *)hooked_mouse_release,  1);
 }

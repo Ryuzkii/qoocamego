@@ -65,6 +65,9 @@ for path, expected in checks.items():
     print(f"  {actual:o} {path}")
 PY
 
+python3 scripts/check_cardv_symbols.py build/custom/bin/cardv
+python3 scripts/check_eagle_symbols.py build/custom/bin/eagle
+
 CC=arm-linux-gnueabihf-gcc
 CAM_LIB="$ROOT/build/rootfs/lib"
 CFLAGS="-O2 -mcpu=cortex-a7 -mthumb -mfloat-abi=hard -mfpu=vfpv3 -fno-stack-protector -fPIC -Wall -Wextra"
@@ -75,10 +78,11 @@ $CC $CFLAGS -c src/thumb_hook.c   -o build/thumb_hook.o
 $CC $CFLAGS -c src/focus_mod.c    -o build/focus_mod.o
 $CC $CFLAGS -c src/zoom_mod.c     -o build/zoom_mod.o
 $CC $CFLAGS -c src/video_mod.c    -o build/video_mod.o
+$CC $CFLAGS -c src/power_mod.c    -o build/power_mod.o
 $CC $CFLAGS -c src/egomod_eagle.c -o build/egomod_eagle.o
 $CC -shared -nostdlib -Wl,-soname,libegomod_eagle.so \
     -Wl,-rpath-link,"$CAM_LIB" \
-    build/thumb_hook.o build/focus_mod.o build/zoom_mod.o build/video_mod.o build/egomod_eagle.o \
+    build/thumb_hook.o build/focus_mod.o build/zoom_mod.o build/video_mod.o build/power_mod.o build/egomod_eagle.o \
     $CAM_LINK_LIBS -o build/libegomod_eagle.so
 
 echo "==> Building libegomod_cardv.so"

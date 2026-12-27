@@ -37,6 +37,9 @@ static inline void egomod_cfg_defaults(egomod_cfg_t *c) {
     c->cpu_max_khz           = 800000;
     c->enable_sys_cleanup    = 1;
     c->unload_unused_wifi    = 0;
+    c->eagle_date_check_ms   = 60000;
+    c->eagle_battery_poll_ms = 2000;
+    c->eagle_battery_dedupe  = 1;
     c->debug_log             = 0;
 }
 
@@ -87,6 +90,9 @@ static inline void egomod_cfg_load(egomod_cfg_t *c, const char *path) {
         else if (strcmp(key, "cpu_max_khz") == 0)        c->cpu_max_khz = atoi(val);
         else if (strcmp(key, "enable_sys_cleanup") == 0) c->enable_sys_cleanup = atoi(val);
         else if (strcmp(key, "unload_unused_wifi") == 0) c->unload_unused_wifi = atoi(val);
+        else if (strcmp(key, "eagle_date_check_ms") == 0) c->eagle_date_check_ms = atoi(val);
+        else if (strcmp(key, "eagle_battery_poll_ms") == 0) c->eagle_battery_poll_ms = atoi(val);
+        else if (strcmp(key, "eagle_battery_dedupe") == 0) c->eagle_battery_dedupe = atoi(val);
         else if (strcmp(key, "debug_log") == 0)        c->debug_log = atoi(val);
     }
     fclose(fp);
@@ -100,6 +106,11 @@ static inline void egomod_cfg_load(egomod_cfg_t *c, const char *path) {
     if (c->idle_dim_sec < 5) c->idle_dim_sec = 5;
     if (c->idle_dim_pct < 10) c->idle_dim_pct = 10;
     if (c->idle_dim_pct > 90) c->idle_dim_pct = 90;
+    if (c->eagle_date_check_ms < 500) c->eagle_date_check_ms = 500;
+    if (c->eagle_date_check_ms > 3600000) c->eagle_date_check_ms = 3600000;
+    if (c->eagle_battery_poll_ms < 500) c->eagle_battery_poll_ms = 500;
+    if (c->eagle_battery_poll_ms > 60000) c->eagle_battery_poll_ms = 60000;
+    c->eagle_battery_dedupe = c->eagle_battery_dedupe ? 1 : 0;
 }
 
 static inline void egomod_log(const char *logpath, int enabled, const char *fmt, ...) {

@@ -2,6 +2,7 @@
 #include "focus_mod.h"
 #include "zoom_mod.h"
 #include "video_mod.h"
+#include "power_mod.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -35,4 +36,5 @@ static void egomod_eagle_init(void) {
     focus_mod_init(&cfg);
     zoom_mod_init(&cfg);
     video_mod_init(&cfg);
+    power_mod_init(&cfg);
 }

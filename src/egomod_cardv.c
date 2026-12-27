@@ -8,6 +8,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -506,11 +507,17 @@ int32_t MI_DISP_HideInputPort(uint32_t layer, uint32_t port) {
 
 /* Binary-verified fixed addresses in cardv (ET_EXEC, update_v3.0.17.ego) */
 typedef int (*fn_vcm_dist_get_t)(uint8_t cam_id, uint32_t *out_mm);
+typedef uint32_t (*fn_vcm_dist_set_t)(uint8_t cam_id, uint32_t dist_mm);
 typedef int (*fn_vcm_step_get_t)(uint8_t cam_id, uint16_t *out_step);
 typedef int (*fn_imu_fifo_ctrl_t)(void);
+typedef int (*fn_autofocus_work_mode_t)(void *self, int mode);
+typedef int (*fn_stop_autofocus_t)(void *self);
 
 #define FN_CARDV_VCM_DIST_GET   ((fn_vcm_dist_get_t)(0x00140040u | 1u))
+#define FN_CARDV_VCM_DIST_SET   ((fn_vcm_dist_set_t)(0x00140df0u | 1u))
 #define FN_CARDV_VCM_STEP_GET   ((fn_vcm_step_get_t)(0x0013fb2cu | 1u))
+#define FN_CARDV_AF_WORK_MODE   ((fn_autofocus_work_mode_t)(0x0013a038u | 1u))
+#define FN_CARDV_STOP_AUTOFOCUS ((fn_stop_autofocus_t)(0x0013a0c0u | 1u))
 /* cardv global g_imu_fd @ 0x3fc14c; gyro.ko FIFO ioctls (avoids KD_ImuStopFifoProc pthread_join deadlock!) */
 #define ADDR_CARDV_IMU_FD       ((volatile int *)0x003fc14cu)
 #define IOCTL_IMU_START_FIFO    0xc0046901u
@@ -606,6 +613,10 @@ static int write_sysfs_int(const char *path, int val) {
 
 static volatile int      g_uvc_mode6_active = 0;
 static volatile uint32_t g_uvc_req_fps      = 30;
+static volatile uint32_t g_uvc_format_fourcc = 0x47504a4du; /* "MJPG" */
+
+#define UVC_FOURCC_MJPG 0x47504a4du
+#define UVC_FOURCC_H264 0x34363248u /* "H264" */
 static volatile int      g_rec_preset       = 0;
 static volatile int      g_rec_custom_used  = 0;
 static volatile int      g_rec_snr_mode     = 3; /* active OV48B sensor mode (3=1080p60 stock) */
@@ -613,6 +624,7 @@ static volatile int      g_in_settings_3fps   = 0; /* set when eagle drops senso
 static volatile int      g_skip_pad1_fps_once = 0; /* skip pad1 SetFps right after pad0 synced sensor mode */
 static pthread_mutex_t   g_rec_mtx            = PTHREAD_MUTEX_INITIALIZER;
 static void rec_sync_sensor_mode(int p);
+static void restore_preview_mode_if_idle(const char *reason);
 static uint64_t g_cardv_boot_ms;
 
 static void resolve_pwr_syms(void) {
@@ -1260,12 +1272,14 @@ typedef int (*fn_uvc_stop_cap_t)(void *dev);
 typedef void *(*fn_uvc_fill_ctrl_t)(void *ctrl, const void *req, int iframe, int iformat);
 typedef int (*fn_uvc_init_t)(const char *devpath);
 typedef int (*fn_usb_funcs_init_t)(int uvc_mode);
+typedef void (*fn_usb_funcs_uninit_t)(void);
 
 #define ADDR_UVC_START_CAP          0x00153094u
 #define ADDR_UVC_STOP_CAP           0x00153030u
 #define ADDR_UVC_FILL_CTRL          0x00153910u
 #define ADDR_UVC_INIT               0x001544a8u
 #define ADDR_USB_FUNCS_INIT         0x00124e40u
+#define ADDR_USB_FUNCS_UNINIT       0x0012509cu
 #define ADDR_UVC_DEV_PTR            ((void *volatile *)0x0040d4c4u)
 #define ADDR_UVC_VIDEO_ENC_PTR      ((void *volatile *)0x0040d4c0u)
 #define FN_CARDV_UVC_UPDATE_ENC     ((int (*)(void))(0x00154424u | 1u))
@@ -1283,17 +1297,248 @@ static thumb_hook_t      g_hk_uvc_stop;
 static thumb_hook_t      g_hk_uvc_fill_ctrl;
 static thumb_hook_t      g_hk_uvc_init;
 static thumb_hook_t      g_hk_usb_funcs_init;
+static thumb_hook_t      g_hk_usb_funcs_uninit;
 typedef int32_t (*fn_sys_bind2_t)(uint16_t soc, const MI_SYS_ChnPort_t *src, const MI_SYS_ChnPort_t *dst,
                                   uint32_t src_fps, uint32_t dst_fps, uint32_t bind_type, uint32_t bind_param);
-typedef int32_t (*fn_sys_unbind_t)(uint16_t soc, const MI_SYS_ChnPort_t *src, const MI_SYS_ChnPort_t *dst);
-
 static uint64_t          g_cardv_boot_ms      = 0;
-static int               g_uvc_120fps_ready   = 0;
 static volatile int      g_uvc_force_bind_120 = 0;
 static volatile int      g_uvc_vdisp_override    = 0;
 static volatile int      g_uvc_vdisp2_started    = 0;
 static volatile uint32_t g_uvc_req_w             = 3840;
 static volatile uint32_t g_uvc_req_h          = 1080;
+
+/* ---- UVC Focus Absolute control (Camera Terminal selector 0x06) ---- */
+
+#define UVC_IOC_VIDIOC_DQEVENT   0x80805659UL
+#define UVC_IOC_SEND_RESPONSE    0x40405501UL
+#define UVC_EVT_SETUP            0x08000004u
+#define UVC_EVT_DATA             0x08000005u
+#define UVC_CTRL_FOCUS_ABS       0x06u
+#define UVC_ENTITY_CAMERA_TERM   0x01u
+#define UVC_REQ_SET_CUR          0x01u
+#define UVC_REQ_GET_CUR          0x81u
+#define UVC_REQ_GET_MIN          0x82u
+#define UVC_REQ_GET_MAX          0x83u
+#define UVC_REQ_GET_RES          0x84u
+#define UVC_REQ_GET_LEN          0x85u
+#define UVC_REQ_GET_INFO         0x86u
+#define UVC_REQ_GET_DEF          0x87u
+#define UVC_REQUEST_DATA_SIZE    60u
+#define UVC_FOCUS_DEFAULT_MM     1100
+
+typedef struct {
+    uint32_t type;
+    uint32_t pad;
+    uint8_t  data[64];
+    uint8_t  tail[56];
+} uvc_v4l2_event_t;
+
+typedef struct {
+    int32_t length;
+    uint8_t data[UVC_REQUEST_DATA_SIZE];
+} uvc_request_data_t;
+
+typedef int (*fn_ioctl_t)(int fd, unsigned long request, ...);
+
+static fn_ioctl_t real_ioctl = NULL;
+static volatile int g_uvc_event_fd = -1;
+static volatile int g_uvc_focus_pending = 0;
+static volatile int g_uvc_focus_rsp_pending = 0;
+static volatile int g_uvc_focus_manual = 0;
+static volatile int g_uvc_focus_mm = UVC_FOCUS_DEFAULT_MM;
+static int32_t g_uvc_focus_rsp_len = -EINVAL;
+static uint8_t g_uvc_focus_rsp_data[UVC_REQUEST_DATA_SIZE];
+
+static uint16_t uvc_get_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t uvc_get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void uvc_put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static int uvc_focus_clamp_mm(int mm) {
+    int lo = g_cfg.focus_min_mm;
+    int hi = g_cfg.focus_max_mm;
+    if (lo < 80) lo = 80;
+    if (hi < lo) hi = 5000;
+    if (mm < lo) return lo;
+    if (mm > hi) return hi;
+    return mm;
+}
+
+static int uvc_focus_hardware_mm(void) {
+    uint32_t dist = 0;
+    uint16_t dac = 0;
+    (void)FN_CARDV_VCM_STEP_GET(0, &dac);
+    if (dac > 0 && FN_CARDV_VCM_DIST_GET(0, &dist) == 0) {
+        if (dist == 0 || dist > (uint32_t)g_cfg.focus_max_mm) {
+            dist = (uint32_t)uvc_focus_clamp_mm(g_cfg.focus_max_mm);
+        }
+        return uvc_focus_clamp_mm((int)dist);
+    }
+    return uvc_focus_clamp_mm(g_uvc_focus_mm);
+}
+
+static int uvc_focus_current_mm(void) {
+    if (g_uvc_focus_manual) return uvc_focus_clamp_mm(g_uvc_focus_mm);
+    return uvc_focus_hardware_mm();
+}
+
+static void uvc_focus_apply_mm(int mm) {
+    mm = uvc_focus_clamp_mm(mm);
+    if (!g_uvc_focus_manual) {
+        /* Manual UVC control must win over any touch/autofocus motor loop. */
+        int sr = FN_CARDV_STOP_AUTOFOCUS(NULL);
+        int mr = FN_CARDV_AF_WORK_MODE(NULL, 0);
+        egomod_log(CARDV_LOG, g_cfg.debug_log,
+                   "UVC_FOCUS: enter manual mode stopAF=%d mode=%d", sr, mr);
+        g_uvc_focus_manual = 1;
+    }
+    uint32_t c0 = FN_CARDV_VCM_DIST_SET(0, (uint32_t)mm);
+    uint32_t c1 = FN_CARDV_VCM_DIST_SET(1, (uint32_t)mm);
+    g_uvc_focus_mm = mm;
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "UVC_FOCUS: SET_CUR %dmm -> code0=%u code1=%u", mm, c0, c1);
+}
+
+static void uvc_focus_handle_event(uvc_v4l2_event_t *ev) {
+    if (!ev) return;
+
+    if (ev->type == UVC_EVT_DATA) {
+        if (!g_uvc_focus_pending) return;
+        g_uvc_focus_pending = 0;
+        uint32_t payload_len = uvc_get_le32(ev->data);
+        if (payload_len >= 2u) {
+            uvc_focus_apply_mm((int)uvc_get_le16(ev->data + 4u));
+        } else {
+            egomod_log(CARDV_LOG, g_cfg.debug_log,
+                       "UVC_FOCUS: DATA payload too short (%u)", payload_len);
+        }
+        return;
+    }
+
+    if (ev->type != UVC_EVT_SETUP) return;
+
+    /* A new setup transaction invalidates any stale response from the last one. */
+    g_uvc_focus_rsp_pending = 0;
+    const uint8_t *setup = ev->data;
+    uint8_t  req_type = setup[0];
+    uint8_t  request  = setup[1];
+    uint16_t wValue   = uvc_get_le16(setup + 2u);
+    uint16_t wIndex   = uvc_get_le16(setup + 4u);
+    uint16_t wLength  = uvc_get_le16(setup + 6u);
+
+    if ((req_type & 0x60u) != 0x20u || (req_type & 0x1fu) != 0x01u) return;
+    if ((wIndex >> 8) != UVC_ENTITY_CAMERA_TERM ||
+        (wValue >> 8) != UVC_CTRL_FOCUS_ABS) {
+        return;
+    }
+
+    uint8_t value[2] = {0, 0};
+    int32_t response_len = -EINVAL;
+
+    switch (request) {
+    case UVC_REQ_SET_CUR:
+        if (wLength != 2u) break;
+        g_uvc_focus_pending = 1;
+        response_len = 2;
+        break;
+    case UVC_REQ_GET_CUR:
+        if (wLength < 2u) break;
+        uvc_put_le16(value, (uint16_t)uvc_focus_current_mm());
+        response_len = 2;
+        break;
+    case UVC_REQ_GET_MIN:
+        if (wLength < 2u) break;
+        uvc_put_le16(value, (uint16_t)uvc_focus_clamp_mm(g_cfg.focus_min_mm));
+        response_len = 2;
+        break;
+    case UVC_REQ_GET_MAX:
+        if (wLength < 2u) break;
+        uvc_put_le16(value, (uint16_t)uvc_focus_clamp_mm(g_cfg.focus_max_mm));
+        response_len = 2;
+        break;
+    case UVC_REQ_GET_RES:
+        if (wLength < 2u) break;
+        uvc_put_le16(value, 1u);
+        response_len = 2;
+        break;
+    case UVC_REQ_GET_DEF:
+        if (wLength < 2u) break;
+        uvc_put_le16(value, (uint16_t)uvc_focus_clamp_mm(UVC_FOCUS_DEFAULT_MM));
+        response_len = 2;
+        break;
+    case UVC_REQ_GET_LEN:
+        uvc_put_le16(value, 2u);
+        response_len = 2;
+        if (wLength < 2u) response_len = (int32_t)wLength;
+        break;
+    case UVC_REQ_GET_INFO:
+        value[0] = 0x03u; /* GET and SET supported, value is not auto-updated */
+        response_len = 1;
+        if (wLength < 1u) response_len = 0;
+        break;
+    default:
+        break;
+    }
+
+    memset(g_uvc_focus_rsp_data, 0, sizeof(g_uvc_focus_rsp_data));
+    if (response_len > 0) {
+        size_t n = (size_t)response_len;
+        if (n > sizeof(g_uvc_focus_rsp_data)) n = sizeof(g_uvc_focus_rsp_data);
+        memcpy(g_uvc_focus_rsp_data, value, n);
+    }
+    g_uvc_focus_rsp_len = response_len;
+    g_uvc_focus_rsp_pending = 1;
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "UVC_FOCUS: setup type=%02x req=%02x sel=%u len=%u -> rsp=%d",
+               req_type, request, (unsigned)(wValue >> 8), wLength, response_len);
+}
+
+static fn_ioctl_t get_real_ioctl(void) {
+    fn_ioctl_t fn = __atomic_load_n(&real_ioctl, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (fn_ioctl_t)dlsym(RTLD_NEXT, "ioctl");
+        if (fn) __atomic_store_n(&real_ioctl, fn, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+
+int ioctl(int fd, unsigned long request, ...) {
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    fn_ioctl_t fn = get_real_ioctl();
+    if (fn && request == UVC_IOC_SEND_RESPONSE && arg &&
+        g_uvc_event_fd >= 0 && fd == g_uvc_event_fd && g_uvc_focus_rsp_pending) {
+        uvc_request_data_t resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.length = g_uvc_focus_rsp_len;
+        if (resp.length > 0) {
+            size_t n = (size_t)resp.length;
+            if (n > sizeof(resp.data)) n = sizeof(resp.data);
+            memcpy(resp.data, g_uvc_focus_rsp_data, n);
+        }
+        g_uvc_focus_rsp_pending = 0;
+        return fn(fd, request, &resp);
+    }
+
+    int ret = fn ? fn(fd, request, arg) : -1;
+    if (ret == 0 && request == UVC_IOC_VIDIOC_DQEVENT && arg &&
+        g_uvc_event_fd >= 0 && fd == g_uvc_event_fd) {
+        uvc_focus_handle_event((uvc_v4l2_event_t *)arg);
+    }
+    return ret;
+}
 
 int32_t MI_SYS_BindChnPort2(uint16_t soc, const MI_SYS_ChnPort_t *src, const MI_SYS_ChnPort_t *dst,
                             uint32_t src_fps, uint32_t dst_fps, uint32_t bind_type, uint32_t bind_param) {
@@ -1476,6 +1721,8 @@ static void *hooked_uvc_fill_ctrl(void *ctrl, const void *req, int iframe, int i
 
     void *dev = *ADDR_UVC_DEV_PTR;
     if (dev) {
+        *(uint32_t *)((uint8_t *)dev + 0x80u) = g_uvc_format_fourcc;
+        *(uint32_t *)((uint8_t *)dev + 0x84u) = 0u;
         *(uint32_t *)((uint8_t *)dev + 0x8cu) = w;
         *(uint32_t *)((uint8_t *)dev + 0x90u) = h;
         *(double   *)((uint8_t *)dev + 0x98u) = (double)fps;
@@ -1491,87 +1738,42 @@ static void *hooked_uvc_fill_ctrl(void *ctrl, const void *req, int iframe, int i
     return ret;
 }
 
-static void vdisp2_reconfigure(uint32_t w, uint32_t h, uint32_t fps, int start_dev, const char *tag) {
+static void vdisp2_update_geometry(uint32_t w, uint32_t h, uint32_t fps) {
+    resolve_pwr_syms();
     fn_vdisp_dev_t     vdisp_stop    = (fn_vdisp_dev_t)dlsym(RTLD_NEXT, "MI_VDISP_StopDev");
-    fn_vdisp_dev_t     vdisp_start   = (fn_vdisp_dev_t)dlsym(RTLD_NEXT, "MI_VDISP_StartDev");
-    fn_vdisp_dev_t     vdisp_close   = (fn_vdisp_dev_t)dlsym(RTLD_NEXT, "MI_VDISP_CloseDevice");
-    fn_vdisp_dev_t     vdisp_open    = (fn_vdisp_dev_t)dlsym(RTLD_NEXT, "MI_VDISP_OpenDevice");
     fn_vdisp_chn_t     vdisp_dis_in  = (fn_vdisp_chn_t)dlsym(RTLD_NEXT, "MI_VDISP_DisableInputChannel");
     fn_vdisp_chn_t     vdisp_en_in   = (fn_vdisp_chn_t)dlsym(RTLD_NEXT, "MI_VDISP_EnableInputChannel");
     fn_vdisp_set_in_t  vdisp_set_in  = (fn_vdisp_set_in_t)dlsym(RTLD_NEXT, "MI_VDISP_SetInputChannelAttr");
     fn_vdisp_get_out_t vdisp_get_out = (fn_vdisp_get_out_t)dlsym(RTLD_NEXT, "MI_VDISP_GetOutputPortAttr");
     fn_vdisp_set_out_t vdisp_set_out = (fn_vdisp_set_out_t)dlsym(RTLD_NEXT, "MI_VDISP_SetOutputPortAttr");
-    fn_sys_unbind_t    sys_unbind    = (fn_sys_unbind_t)dlsym(RTLD_NEXT, "MI_SYS_UnBindChnPort");
-    resolve_pwr_syms();
-
-    if (!vdisp_stop || !vdisp_start || !vdisp_close || !vdisp_open ||
-        !vdisp_dis_in || !vdisp_en_in || !vdisp_set_in || !vdisp_get_out || !vdisp_set_out) {
-        return;
-    }
+    if (!vdisp_stop || !vdisp_dis_in || !vdisp_en_in || !vdisp_set_in ||
+        !vdisp_get_out || !vdisp_set_out) return;
 
     MI_VDISP_OutputPortAttr_t out_attr;
     memset(&out_attr, 0, sizeof(out_attr));
     if (vdisp_get_out(2, 0, &out_attr) != 0) {
-        out_attr.ePixelFormat = 11u;       /* E_MI_SYS_PIXEL_FRAME_YUV_SEMIPLANAR_420 */
-        out_attr.u32BgColor   = 0x800080u; /* black in YUV */
+        out_attr.ePixelFormat = 11u;
+        out_attr.u32BgColor   = 0x800080u;
     }
     out_attr.u32Width   = w;
     out_attr.u32Height  = h;
     out_attr.u32FrmRate = fps;
 
     uint32_t eye_w = w / 2u;
-    uint32_t eye_h = h;
-    MI_VDISP_InputChnAttr_t chn0 = { eye_w, 0, eye_w, eye_h, 0 }; /* Cam0 Right eye */
-    MI_VDISP_InputChnAttr_t chn1 = { 0,     0, eye_w, eye_h, 0 }; /* Cam1 Left eye  */
-
-    if (sys_unbind) {
-        MI_SYS_ChnPort_t s0 = { 34u, 0u, 0u, 0u }, d0 = { 14u, 2u, 0u, 0u };
-        MI_SYS_ChnPort_t s1 = { 34u, 0u, 1u, 0u }, d1 = { 14u, 2u, 1u, 0u };
-        MI_SYS_ChnPort_t vo = { 14u, 2u, 0u, 0u }, v0 = { 2u, 0u, 0u, 0u }, v3 = { 2u, 8u, 3u, 0u };
-        MI_SYS_ChnPort_t t13 = { 34u, 3u, 13u, 0u }, t14 = { 34u, 3u, 14u, 0u };
-        sys_unbind(0, &s0, &d0);
-        sys_unbind(0, &s1, &d1);
-        sys_unbind(0, &vo, &v0);
-        sys_unbind(0, &vo, &v3);
-        sys_unbind(0, &vo, &t13);
-        sys_unbind(0, &vo, &t14);
-    }
-
-    /* Resize Scl0(0, 0/1, 0) while unbound from Vdisp2 so OutputW/H always updates cleanly */
-    MI_SYS_WindowSize_t eye_sz = { (uint16_t)eye_w, (uint16_t)eye_h };
-    int sc0 = FN_CARDV_SCL_CHANGE_SIZE(0, 0, 0, &eye_sz);
-    int sc1 = FN_CARDV_SCL_CHANGE_SIZE(0, 1, 0, &eye_sz);
-
-    /* Match stock CarDV_VdispModuleUnInit -> CarDV_VdispModuleInit sequence */
+    MI_VDISP_InputChnAttr_t chn0 = { eye_w, 0, eye_w, h, 0 };
+    MI_VDISP_InputChnAttr_t chn1 = { 0,     0, eye_w, h, 0 };
     int sp = vdisp_stop(2);
     g_uvc_vdisp2_started = 0;
     vdisp_dis_in(2, 0);
     vdisp_dis_in(2, 1);
-    int cl = vdisp_close(2);
-    int op = vdisp_open(2);
-    int i0 = vdisp_set_in(2, 0, &chn0);
-    int e0 = vdisp_en_in(2, 0);
-    int i1 = vdisp_set_in(2, 1, &chn1);
-    int e1 = vdisp_en_in(2, 1);
     int oo = vdisp_set_out(2, 0, &out_attr);
-    int st = 0, dp = 0;
-    if (start_dev) {
-        st = vdisp_start(2);
-        if (st == 0) g_uvc_vdisp2_started = 1;
-        if (real_sys_set_depth) {
-            MI_SYS_ChnPort_t vo = { 14u, 2u, 0u, 0u };
-            dp = real_sys_set_depth(0, &vo, 0u, 3u);
-        }
-    }
-    {
-        MI_SYS_ChnPort_t s0 = { 34u, 0u, 0u, 0u }, d0 = { 14u, 2u, 0u, 0u };
-        MI_SYS_ChnPort_t s1 = { 34u, 0u, 1u, 0u }, d1 = { 14u, 2u, 1u, 0u };
-        MI_SYS_BindChnPort2(0, &s0, &d0, 120u, 120u, 1u, 0u);
-        MI_SYS_BindChnPort2(0, &s1, &d1, 120u, 120u, 1u, 0u);
-    }
+    int i0 = vdisp_set_in(2, 0, &chn0);
+    int i1 = vdisp_set_in(2, 1, &chn1);
+    int e0 = vdisp_en_in(2, 0);
+    int e1 = vdisp_en_in(2, 1);
     egomod_log(CARDV_LOG, g_cfg.debug_log,
-               "%s: Vdisp2(%ux%u@%u) scl=%d,%d sp=%d cl=%d op=%d i=%d,%d e=%d,%d oo=%d st=%d dp=%d",
-               tag ? tag : "VDISP2", w, h, fps, sc0, sc1, sp, cl, op, i0, i1, e0, e1, oo, st, dp);
+               "UVC: Vdisp2 update %ux%u@%u sp=%d oo=%d i=%d,%d e=%d,%d",
+               w, h, fps, sp, oo, i0, i1, e0, e1);
 }
 
 static void uvc_reconfigure_pre_start(uint32_t w, uint32_t h, uint32_t fps) {
@@ -1612,10 +1814,15 @@ static void uvc_reconfigure_pre_start(uint32_t w, uint32_t h, uint32_t fps) {
     int sc1 = FN_CARDV_SCL_CHANGE_SIZE(0, 1, 0, &eye_sz);
     egomod_log(CARDV_LOG, g_cfg.debug_log, "UVC: pre Scl0(%ux%u) r0=%d r1=%d", eye_w, eye_h, sc0, sc1);
 
-    /* 3. Cleanly Close->Open->Reconfigure Vdisp2 so resolution switches never return BUSY */
-    vdisp2_reconfigure(w, h, fps, 0, "UVC");
+    /*
+     * Leave Vdisp2 initialization and binding to stock startVideoEncoder().
+     * Reconfiguring it here creates a second bind attempt and makes the
+     * subsequent encoder bind fail. The MI_VDISP wrappers already inject
+     * the requested output size while stock performs the single bind.
+     */
+    vdisp2_update_geometry(w, h, fps);
 
-    /* 4. Configure UVC VideoEncoder BEFORE orig() starts it */
+    /* 3. Configure UVC VideoEncoder BEFORE orig() starts it */
     void *enc = *ADDR_UVC_VIDEO_ENC_PTR;
     if (enc) {
         int er = FN_CARDV_VENC_SET_RES(enc, w, h);
@@ -1630,34 +1837,102 @@ static void uvc_reconfigure_pre_start(uint32_t w, uint32_t h, uint32_t fps) {
     g_uvc_cur_fps = fps;
 }
 
+static void uvc_reinit_encoder_for_mode(uint32_t w, uint32_t h, uint32_t fps) {
+    void *enc = *ADDR_UVC_VIDEO_ENC_PTR;
+    if (!enc) {
+        FN_CARDV_UVC_UPDATE_ENC();
+        enc = *ADDR_UVC_VIDEO_ENC_PTR;
+    }
+    if (!enc) return;
+
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "UVC: reinit enc=%p id=%u/%u mode=%u src=%u/%u wh=%ux%u target=%ux%u@%u",
+               enc, *(uint32_t *)enc, *(uint32_t *)((uint8_t *)enc + 4u),
+               *(uint8_t *)((uint8_t *)enc + 0x48u),
+               *(uint32_t *)((uint8_t *)enc + 0x78u),
+               *(uint32_t *)((uint8_t *)enc + 0x7cu),
+               *(uint32_t *)((uint8_t *)enc + 0x24u),
+               *(uint32_t *)((uint8_t *)enc + 0x28u), w, h, fps);
+    FN_CARDV_VENC_UNINIT(enc);
+    if (g_uvc_format_fourcc == UVC_FOURCC_MJPG) {
+        *(uint8_t *)((uint8_t *)enc + 0x48u) = 2u;
+        *(uint32_t *)enc = 8u;
+    } else {
+        *(uint8_t *)((uint8_t *)enc + 0x48u) = 0u;
+        *(uint32_t *)enc = 0u;
+    }
+    FN_CARDV_VENC_INIT(enc);
+    FN_CARDV_VENC_SET_RES(enc, w, h);
+    FN_CARDV_VENC_SET_FPS(enc, fps, 0);
+    FN_CARDV_VENC_SET_GOP(enc, fps);
+    int (*venc_get_attr)(uint32_t, uint32_t, void *) =
+        (int (*)(uint32_t, uint32_t, void *))dlsym(RTLD_DEFAULT, "MI_VENC_GetChnAttr");
+    if (venc_get_attr) {
+        uint8_t attr[80];
+        memset(attr, 0, sizeof(attr));
+        int gr = venc_get_attr(*(uint32_t *)enc,
+                               *(uint32_t *)((uint8_t *)enc + 4u), attr);
+        egomod_log(CARDV_LOG, g_cfg.debug_log,
+                   "UVC: VENC attr rc=%d id=%u/%u wh=%ux%u",
+                   gr, *(uint32_t *)enc,
+                   *(uint32_t *)((uint8_t *)enc + 4u),
+                   *(uint32_t *)(attr + 24u), *(uint32_t *)(attr + 28u));
+    }
+}
+
+static void uvc_ensure_encoder_for_mode(uint32_t w, uint32_t h, uint32_t fps) {
+    void *enc = *ADDR_UVC_VIDEO_ENC_PTR;
+    if (!enc) {
+        FN_CARDV_UVC_UPDATE_ENC();
+        enc = *ADDR_UVC_VIDEO_ENC_PTR;
+    }
+    if (!enc) return;
+
+    uint32_t want_dev = (g_uvc_format_fourcc == UVC_FOURCC_MJPG) ? 8u : 0u;
+    uint8_t  want_mode = (g_uvc_format_fourcc == UVC_FOURCC_MJPG) ? 2u : 0u;
+    uint32_t have_dev = *(uint32_t *)enc;
+    uint8_t  have_mode = *(uint8_t *)((uint8_t *)enc + 0x48u);
+    if (have_dev == want_dev && have_mode == want_mode) return;
+
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "UVC: restoring encoder format id=%u mode=%u -> id=%u mode=%u",
+               have_dev, have_mode, want_dev, want_mode);
+    uvc_reinit_encoder_for_mode(w, h, fps);
+}
+
 static int hooked_usb_funcs_init(int uvc_mode) {
-    /*
-     * When eagle switches into UVC mode (after boot settles, >10s), pre-switch
-     * the full Sensor -> VIF -> ISP -> SCL0 -> VDISP2 pipeline to resIdx=6
-     * (1280x720@120fps, dual-sensor 221 Mpix/s = ZERO ISP drops!) and preserve
-     * its pCus_init VTS=833 (true 120fps) by skipping pCus_SetFPS(120)'s buggy
-     * VTS=1666 overwrite!
-     */
+    /* KD_USB_UVC_E: 0=mjpeg@30, 1=h264@30, 2=h264@60 */
+    g_uvc_format_fourcc = (uvc_mode == 0) ? UVC_FOURCC_MJPG : UVC_FOURCC_H264;
+    g_uvc_focus_pending = 0;
+    g_uvc_focus_rsp_pending = 0;
+    g_uvc_focus_manual = 0;
+
+    /* Match the selected stock UVC mode before cardv opens /dev/video. */
     uint64_t now = egomod_now_ms();
     if (g_cardv_boot_ms > 0 && (now - g_cardv_boot_ms) > 10000ULL) {
         resolve_pwr_syms();
-        g_uvc_force_bind_120 = 1;
-        g_uvc_mode6_active   = 1;
-        int sr = FN_CARDV_SET_SENSOR_MODE(NULL, 6u /* 1280x720@120fps: true 120fps, 0 ISP drops */);
-        g_uvc_120fps_ready = (sr == 0);
-        if (!g_uvc_120fps_ready) g_uvc_mode6_active = 0;
+        int init_preset = (uvc_mode == 2) ? 1 : 2; /* H264@60=1080p60, otherwise 1080p30 */
+        rec_sync_sensor_mode(init_preset);
         egomod_log(CARDV_LOG, g_cfg.debug_log,
-                   "UVC_PreInit(mode=%d): setSensorMode(6, VTS=833) rc=%d", uvc_mode, sr);
+                   "UVC_PreInit(mode=%d): selected sensor mode %d",
+                   uvc_mode, g_rec_snr_mode);
     }
     fn_usb_funcs_init_t orig = (fn_usb_funcs_init_t)g_hk_usb_funcs_init.trampoline;
     int ret = orig ? orig(uvc_mode) : -1;
-    if (ret == 0 && g_uvc_120fps_ready) {
-        int ur = FN_CARDV_UVC_UPDATE_ENC();
-        egomod_log(CARDV_LOG, g_cfg.debug_log,
-                   "UVC_PreInit(mode=%d): orig=0 updateEnc=%d enc=%p",
-                   uvc_mode, ur, *ADDR_UVC_VIDEO_ENC_PTR);
-    }
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "UVC_PreInit(mode=%d): orig=%d enc=%p",
+               uvc_mode, ret, *ADDR_UVC_VIDEO_ENC_PTR);
     return ret;
+}
+
+static void hooked_usb_funcs_uninit(void) {
+    fn_usb_funcs_uninit_t orig = (fn_usb_funcs_uninit_t)g_hk_usb_funcs_uninit.trampoline;
+    if (orig) orig();
+    g_uvc_event_fd = -1;
+    g_uvc_focus_pending = 0;
+    g_uvc_focus_rsp_pending = 0;
+    g_uvc_focus_manual = 0;
+    restore_preview_mode_if_idle("usb_uninit");
 }
 
 static int hooked_uvc_init(const char *devpath) {
@@ -1702,6 +1977,13 @@ static int hooked_uvc_init(const char *devpath) {
     }
     fn_uvc_init_t orig = (fn_uvc_init_t)g_hk_uvc_init.trampoline;
     int ret = orig ? orig(use_path) : -1;
+    g_uvc_event_fd = -1;
+    g_uvc_focus_pending = 0;
+    g_uvc_focus_rsp_pending = 0;
+    if (ret == 0) {
+        void *active = *ADDR_UVC_DEV_PTR;
+        if (active) g_uvc_event_fd = *(const int *)active;
+    }
     if (ret != 0) {
         void *d2 = *ADDR_UVC_DEV_PTR;
         if (d2 && *(const int8_t *)((const uint8_t *)d2 + 0x138u) >= 0) {
@@ -1714,6 +1996,7 @@ static int hooked_uvc_init(const char *devpath) {
 
 static int hooked_uvc_start_capture(void *dev, uint32_t r1, uint32_t r2, uint32_t r3) {
     uint32_t w = 3840, h = 1080, fps = 30;
+    int is_custom = 0;
     if (dev) {
         w   = *(const uint32_t *)((const uint8_t *)dev + 0x8cu);
         h   = *(const uint32_t *)((const uint8_t *)dev + 0x90u);
@@ -1729,7 +2012,11 @@ static int hooked_uvc_start_capture(void *dev, uint32_t r1, uint32_t r2, uint32_
         backlight_dim_set(0);
         audio_wake_now();
 
-        int is_custom = (w != 3840 || h != 1080 || fps > 30);
+        int sensor_preset = (fps >= 120u) ? 3 : ((fps <= 30u) ? 2 : 1);
+        rec_sync_sensor_mode(sensor_preset);
+        /* Sensor-mode switches reset the UVC VENC to its default codec. */
+        uvc_ensure_encoder_for_mode(w, h, fps);
+        is_custom = (w != 3840 || h != 1080 || fps > 60);
         if (is_custom || g_uvc_custom_active) {
             uvc_reconfigure_pre_start(w, h, fps);
             g_uvc_req_w          = w;
@@ -1741,6 +2028,8 @@ static int hooked_uvc_start_capture(void *dev, uint32_t r1, uint32_t r2, uint32_
     }
     fn_uvc_start_cap_t orig = (fn_uvc_start_cap_t)g_hk_uvc_start.trampoline;
     int ret = orig ? orig(dev, r1, r2, r3) : 0;
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "UVC_StartCapture pipeline ret=%d", ret);
     g_uvc_vdisp_override = 0;
     if (!g_uvc_vdisp2_started) {
         fn_vdisp_dev_t vdisp_start = (fn_vdisp_dev_t)dlsym(RTLD_NEXT, "MI_VDISP_StartDev");
@@ -1760,6 +2049,7 @@ static int hooked_uvc_stop_capture(void *dev) {
     g_uvc_active = 0;
     g_last_rec_stop_ms = egomod_now_ms();
     pthread_mutex_unlock(&g_pwr_mtx);
+    restore_preview_mode_if_idle("uvc_stop");
     return ret;
 }
 
@@ -1869,6 +2159,34 @@ static void rec_sync_sensor_mode(int preset_idx) {
     (void)FN_CARDV_ISP_SET_AE_RANGE(0, &ae);
     (void)FN_CARDV_ISP_SET_AE_RANGE(1, &ae);
     pthread_mutex_unlock(&g_rec_mtx);
+
+    pthread_mutex_lock(&g_pwr_mtx);
+    g_snr_target_fps     = fps;
+    g_snr_idle_throttled = 0;
+    g_last_activity_ms   = egomod_now_ms();
+    pthread_mutex_unlock(&g_pwr_mtx);
+}
+
+static void restore_preview_mode_if_idle(const char *reason) {
+    int should_restore = 0;
+    pthread_mutex_lock(&g_pwr_mtx);
+    if (g_venc_video_mask == 0 && !g_uvc_active && !g_in_settings_3fps &&
+        (g_rec_custom_used || g_uvc_mode6_active || g_rec_snr_mode != 3)) {
+        should_restore = 1;
+    }
+    pthread_mutex_unlock(&g_pwr_mtx);
+    if (!should_restore) return;
+
+    egomod_log(CARDV_LOG, g_cfg.debug_log,
+               "PWR: restore preview mode 3 after %s (was mode %d)",
+               reason ? reason : "stream_stop", g_rec_snr_mode);
+    g_skip_pad1_fps_once = 0;
+    rec_sync_sensor_mode(0);
+    if (g_rec_snr_mode == 3) {
+        pthread_mutex_lock(&g_pwr_mtx);
+        g_rec_custom_used = 0;
+        pthread_mutex_unlock(&g_pwr_mtx);
+    }
 }
 
 static void rec_apply_encoder_only(int preset_idx) {
@@ -1945,11 +2263,15 @@ static int hooked_record_start(const char *path, uint32_t len) {
     if (p > 0 && p < EGOMOD_VIDEO_PRESET_COUNT) {
         rec_sync_sensor_mode(p); /* no-op if already switched on Settings exit! */
         rec_apply_encoder_only(p);
+        pthread_mutex_lock(&g_pwr_mtx);
         g_rec_custom_used = 1;
+        pthread_mutex_unlock(&g_pwr_mtx);
     } else if (g_rec_custom_used) {
         rec_sync_sensor_mode(0);
         rec_apply_encoder_only(0);
+        pthread_mutex_lock(&g_pwr_mtx);
         g_rec_custom_used = 0;
+        pthread_mutex_unlock(&g_pwr_mtx);
     }
     fn_record_start_t orig = (fn_record_start_t)g_hk_record_start.trampoline;
     return orig ? orig(path, len) : -1;
@@ -2001,6 +2323,7 @@ static void egomod_cardv_init(void) {
     thumb_hook_install(&g_hk_uvc_fill_ctrl,  (uintptr_t)ADDR_UVC_FILL_CTRL,  (void *)hooked_uvc_fill_ctrl,     1);
     thumb_hook_install(&g_hk_uvc_start,      (uintptr_t)ADDR_UVC_START_CAP,  (void *)hooked_uvc_start_capture, 1);
     thumb_hook_install(&g_hk_uvc_stop,       (uintptr_t)ADDR_UVC_STOP_CAP,   (void *)hooked_uvc_stop_capture,  1);
+    thumb_hook_install(&g_hk_usb_funcs_uninit, (uintptr_t)ADDR_USB_FUNCS_UNINIT, (void *)hooked_usb_funcs_uninit, 1);
     thumb_hook_install(&g_hk_start_preview,  (uintptr_t)ADDR_START_PREVIEW,  (void *)hooked_start_preview,     1);
     thumb_hook_install(&g_hk_record_start,   (uintptr_t)ADDR_RECORD_START,   (void *)hooked_record_start,      1);
 

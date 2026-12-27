@@ -29,6 +29,14 @@ MOD_CUSTOM_MAX_LEBS = 403
 # A 4 MiB UBIFS journal keeps the modified image inside the original 403-LEB volume.
 UBIFS_JOURNAL_BYTES = 4 * 1024 * 1024
 
+# usb_f_uvc.ko builds the Camera Terminal bmControls bitmap inside
+# uvc_alloc_inst(). The stock bytes are [0x02, 0x00, 0x00] (AE mode only).
+# Set D5 (UVC_CT_FOCUS_ABSOLUTE_CONTROL) to expose V4L2_CID_FOCUS_ABSOLUTE.
+UVC_KMOD_PATH = Path("modules/4.9.227/usb_f_uvc.ko")
+UVC_KMOD_BMCONTROLS_OFF = 0x109C
+UVC_KMOD_BMCONTROLS_ORIG = bytes.fromhex("00000302")
+UVC_KMOD_BMCONTROLS_PATCHED = bytes.fromhex("00000322")
+
 NEW_KANDAO_INIT = """#!/bin/sh
 echo 0 > /proc/mi_modules/mi_sys/debug_level
 
@@ -78,7 +86,6 @@ if [ -x "$SH_DIAG" ]; then
     "$SH_DIAG" &
 fi
 """
-
 
 def tree_manifest(root: Path) -> dict[str, dict]:
     manifest: dict[str, dict] = {}
@@ -161,26 +168,35 @@ def patch_eagle_usb(stage_dir: Path) -> None:
     )
 
     usb_txt = usb_txt.replace(
-        "init_usb()\n{\n",
-        "init_usb()\n{\n\t[ -d ${USB_CONFIGS_DIR}/strings/0x409 ] && return 0\n",
-        1,
-    )
-    usb_txt = usb_txt.replace(
         "config_uvc()\n{\n",
-        "config_uvc()\n{\n\t[ -e ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/streaming/class/hs/default ] && return 0\n",
+        "# egomod: trim whitespace so an empty UDC file is not mistaken for a bound gadget\n"
+        "usb_udc_is_bound()\n"
+        "{\n"
+        "\t[ -n \"$(cat ${USB_DEVICE_DIR}/UDC 2>/dev/null)\" ]\n"
+        "}\n\n"
+        "config_uvc()\n{\n",
         1,
     )
     usb_txt = usb_txt.replace(
-        "config_msdc()\n{\n",
-        "config_msdc()\n{\n\t[ -d ${USB_FUNCTIONS_DIR}/mass_storage.instance0 ] && return 0\n",
+        "/bFrameIndex\n",
+        "/bFrameIndex 2>/dev/null || true\n",
+    )
+    usb_txt = usb_txt.replace(
+        "    ln -s ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/header/default ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/class/fs/default\n",
+        "    [ -L ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/class/fs/default ] || ln -s ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/header/default ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/class/fs/default\n",
+        1,
+    )
+    usb_txt = usb_txt.replace(
+        "    ln -s ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/header/default ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/class/ss/default\n",
+        "    [ -L ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/class/ss/default ] || ln -s ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/header/default ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX}/control/class/ss/default\n",
         1,
     )
     usb_txt = usb_txt.replace(
         "uninit_usb()\n{\n" + guard + '\techo "" > ${USB_DEVICE_DIR}/UDC\n    rm ${USB_CONFIGS_DIR}/*.instance*\n',
         "uninit_usb()\n{\n" + guard
-        + "\t[ -f ${USB_DEVICE_DIR}/UDC ] && echo \"\" > ${USB_DEVICE_DIR}/UDC 2>/dev/null || true\n"
-        + "\trm -f ${USB_CONFIGS_DIR}/*.instance* 2>/dev/null || true\n"
-        + "\treturn 0\n",
+        + "\tusb_udc_is_bound && echo \"\" > ${USB_DEVICE_DIR}/UDC 2>/dev/null || true\n"
+        + "\tsleep 1\n"
+        + "\trm -f ${USB_CONFIGS_DIR}/*.instance* 2>/dev/null || true\n",
         1,
     )
     usb_txt = usb_txt.replace(
@@ -193,22 +209,54 @@ def patch_eagle_usb(stage_dir: Path) -> None:
         "\t[ -L ${USB_CONFIGS_DIR}/mass_storage.instance0 ] || ln -s ${USB_FUNCTIONS_DIR}/mass_storage.instance0 ${USB_CONFIGS_DIR}/mass_storage.instance0\n",
         1,
     )
-
+    usb_txt = usb_txt.replace(
+        "disable_udc()\n{\n" + guard + "\techo \"\" > ${USB_DEVICE_DIR}/UDC\n",
+        "disable_udc()\n{\n" + guard
+        + "\tusb_udc_is_bound && echo \"\" > ${USB_DEVICE_DIR}/UDC 2>/dev/null || true\n",
+        1,
+    )
+    usb_txt = usb_txt.replace(
+        "enable_udc()\n{\n",
+        "enable_udc()\n{\n\tusb_udc_is_bound && return 0\n",
+        1,
+    )
     required = [
         "egomod_usb_normal",
         "dwFrameInterval",
         "83333\\n166666\\n333333\\n666666\\n1000000",
         "config_frame_mjpeg 2560 720 83333 2",
         "config_frame_h264 2560 720 83333 2",
-        "[ -d ${USB_CONFIGS_DIR}/strings/0x409 ] && return 0",
-        "echo \"\" > ${USB_DEVICE_DIR}/UDC 2>/dev/null || true",
+        "usb_udc_is_bound()",
+        "usb_udc_is_bound && echo \"\" > ${USB_DEVICE_DIR}/UDC 2>/dev/null || true",
+        "\tsleep 1\n",
+        "usb_udc_is_bound && return 0",
     ]
+    if "cleanup_uvc_formats" in usb_txt or "EGOMOD_UVC_EXISTED" in usb_txt:
+        raise RuntimeError("eagle_usb.sh still contains UVC configfs reuse workaround")
     missing = [item for item in required if item not in usb_txt]
     if missing:
         raise RuntimeError(f"eagle_usb.sh patch verification failed: {missing}")
 
     usb_sh.write_text(usb_txt, encoding="utf-8", newline="\n")
     os.chmod(usb_sh, 0o775)
+
+
+def patch_uvc_module(stage_dir: Path) -> None:
+    module = stage_dir / UVC_KMOD_PATH
+    if not module.is_file():
+        raise RuntimeError(f"official custom tree is missing {UVC_KMOD_PATH}")
+
+    data = bytearray(module.read_bytes())
+    off = UVC_KMOD_BMCONTROLS_OFF
+    original = bytes(data[off:off + len(UVC_KMOD_BMCONTROLS_ORIG)])
+    if original != UVC_KMOD_BMCONTROLS_ORIG:
+        raise RuntimeError(
+            f"unexpected usb_f_uvc Camera Terminal bmControls bytes at {off:#x}: "
+            f"{original.hex()}"
+        )
+    data[off:off + len(UVC_KMOD_BMCONTROLS_PATCHED)] = UVC_KMOD_BMCONTROLS_PATCHED
+    module.write_bytes(data)
+    module.chmod(0o775)
 
 
 def patch_wifi_init(stage_dir: Path) -> None:
@@ -321,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
 
     source_manifest = tree_manifest(stage_dir)
     patch_eagle_usb(stage_dir)
+    patch_uvc_module(stage_dir)
     patch_wifi_init(stage_dir)
     install_overlay(stage_dir, args.build_dir)
     verify_critical_permissions(stage_dir)

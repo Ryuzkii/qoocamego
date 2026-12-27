@@ -143,6 +143,10 @@ typedef struct {
     int   cpu_max_khz;           /* default 800000 */
     int   enable_sys_cleanup;    /* default 1: silence logs, down eth0/1, rmmod unused */
     int   unload_unused_wifi;    /* default 1: rmmod bcmdhd if Wi-Fi is off */
+    /* Eagle periodic refresh / repaint refactoring */
+    int   eagle_date_check_ms;    /* default 60000: date-range safety check cadence */
+    int   eagle_battery_poll_ms;  /* default 2000: camera battery/storage polling cadence */
+    int   eagle_battery_dedupe;   /* default 1: skip unchanged top-bar battery updates */
     int   debug_log;             /* default 0 (set 1 to log to /tmp/egomod_*.log) */
 } egomod_cfg_t;
 
