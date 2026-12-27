@@ -1,0 +1,22 @@
+# QooCam EGO v3.0.17 single-pass rescue package
+bootframebuffer progressbar 5
+fatload mmc 0 0x21000000 ROOTFS700.BIN 0x700000 0
+nand erase 0xdc0000 0x700000
+nand write.e 0x21000000 0xdc0000 0x700000
+bootframebuffer progressbar 25
+fatload mmc 0 0x22000000 ENV0NEW.BIN 0x20000 0
+nand erase 0x380000 0x20000
+nand write.e 0x22000000 0x380000 0x20000
+bootframebuffer progressbar 40
+fatload mmc 0 0x23000000 $(SdUpgradeImage) 0x24f6a4 0x4000
+fatload mmc 0 0x21000000 $(SdUpgradeImage) 0x700000 0x254000
+fatrm mmc 0 UBOOT
+fatrm mmc 0 SigmastarUpgradeSD.bin
+fatrm mmc 0 SigmastarUpgrade.bin
+fatrm mmc 0 SigmastarUpgradeSD_SSC8838G.bin
+fatrm mmc 0 Update.eagle
+fatrm mmc 0 update.eagle
+fatrm mmc 0 auto_update.txt
+bootframebuffer progressbar 60
+bootm 0x23000000
+% <- this is end of script symbol

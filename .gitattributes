@@ -1,0 +1,9 @@
+*.bin binary
+*.BIN binary
+*.ego binary
+*.so binary
+*.ko binary
+rescue/sd-files/UBOOT binary
+rescue/sd-files/update.eagle binary
+rescue/sd-files/Update.eagle binary
+rescue/sd-files/auto_update.txt binary
